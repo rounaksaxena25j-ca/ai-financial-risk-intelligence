@@ -23,9 +23,6 @@ from financial_engine.extraction import (
     extract_financial_data,
     detect_company_name,
 )
-from financial_engine.risk_engine import (
-    generate_financial_intelligence,
-)# ============================================================
 # PAGE CONFIGURATION & STYLING
 # ============================================================
 
@@ -161,18 +158,76 @@ def get_value(data, key):
     try: return float(value)
     except Exception: return None
 
+def generate_financial_intelligence(data):
+    """Report observed amounts and movements without assigning risk grades."""
+    import math
+    rows = []
+    def val(key, prefix=""):
+        n = get_value(data, prefix+key)
+        return n if n is not None and math.isfinite(n) else None
+
+    def add(title, keys, formula, unit, evidence, review):
+        def calculate(prefix):
+            args = [val(k,prefix) for k in keys]
+            if None in args or (len(args)>1 and args[1]<=0):
+                return None
+            return args[0] if len(args)==1 else args[0]/args[1]*(100 if unit=="%" else 1)
+        now, old = calculate(""), calculate("previous_")
+        def fmt(n):
+            return "unavailable" if n is None else f"{n:,.2f}{unit}"
+        level = "Both periods" if None not in (now,old) else "One period" if (now is not None or old is not None) else "Unavailable"
+        text = f"Current: {fmt(now)}. Previous: {fmt(old)}."
+        if None not in (now,old):
+            delta = now-old
+            if delta == 0:
+                text += " Unchanged."
+            else:
+                action = "increased" if delta>0 else "decreased"
+                difference = (f"{abs(delta):,.2f} percentage points" if unit=="%" else
+                              f"{abs(delta)/old*100:.1f}%" if not unit and old>0 else fmt(abs(delta)))
+                text += f" {title} {action} by {difference}."
+        if level != "Both periods":
+            missing = []
+            for prefix, period in [("", "current"), ("previous_", "previous")]:
+                for i,k in enumerate(keys):
+                    amount = val(k,prefix)
+                    if amount is None or (i==1 and amount<=0):
+                        missing.append(period+" "+k.replace("_"," ")+(" (must be positive)" if i==1 else ""))
+            text += " Needed: "+", ".join(missing)+"."
+        rows.append(dict(title=title,level=level,flagged_reason=text,
+                         why_it_matters=formula+" "+evidence,what_to_check=review))
+
+    add("Current ratio",["current_assets","current_liabilities"],"Current assets / current liabilities.","x",
+        "This compares year-end balances.", "Check cash availability and payment dates.")
+    add("Receivables",["trade_receivables"],"Closing trade receivables.","",
+        "A balance alone cannot establish late payment.", "Compare invoice due dates with receipts.")
+    add("Inventory",["inventory"],"Closing inventory.","",
+        "Changes in stock value alone cannot establish obsolescence.", "Check stock ageing and subsequent sales.")
+    rev, prev = val("revenue"),val("revenue","previous_")
+    inv, base = val("inventory"),val("inventory","previous_")
+    if None not in (inv,base,rev,prev) and base>0 and prev>0:
+        diff = 100*(inv/base-rev/prev)
+        rows[-1]["flagged_reason"] += (f" Revenue change: {100*(rev/prev-1):+.1f}%. "
+            f"Inventory change minus revenue change: {diff:+.1f} percentage points.")
+    add("Debt to equity",["total_debt","total_equity"],"Total borrowings / equity.","x",
+        "The ratio measures leverage at each date.", "Review debt maturities and repayment terms.")
+    if val("total_debt") is not None and val("total_equity") is not None:
+        rows[-1]["flagged_reason"] += f" Current borrowings: {val('total_debt'):,.2f}. Equity: {val('total_equity'):,.2f}."
+    add("Net margin",["net_profit","revenue"],"Net profit / revenue x 100.","%",
+        "Negative margins indicate a loss on positive revenue.", "Reconcile the cost and income schedules.")
+    add("Operating cash flow",["operating_cash_flow"],"Reported operating cash flow.","",
+        "Only comparable periods support a change calculation.", "Confirm the reporting entity and year.")
+    add("Net profit",["net_profit"],"Profit after tax.","",
+        "Profit and operating cash flow can differ.", "Reconcile non-cash expenses and working capital.")
+    both = sum(r["level"]=="Both periods" for r in rows)
+    return {"observations":rows, "coverage":f"{both} of {len(rows)}",
+            "management_summary":"Measures with two usable periods. Coverage does not measure financial health."}
+
+
 def calculate_change_label(change):
-    if change is None: return "INSUFFICIENT DATA"
-    if change > 10: return "SIGNIFICANT INCREASE"
-    if change > 3: return "INCREASE"
-    if change < -10: return "SIGNIFICANT DECREASE"
-    if change < -3: return "DECREASE"
-    return "STABLE"
+    if change is None: return "Unavailable"
+    return "Increase" if change>0 else "Decrease" if change<0 else "Unchanged"
 
-
-# ============================================================
-# PDF REPORT GENERATOR (SAFE TYPE-CHECKING)
-# ============================================================
 
 def pdf_checks(book, data):
     """Compare current balances with the supported ratio schedule, in workbook units."""
@@ -269,19 +324,13 @@ def create_pdf_report(company_name, financial_data, intelligence, trend_rows, ra
     story.append(t_move)
     story.append(Spacer(1, 10))
 
-    story.append(Paragraph("Priority Risk Findings & Investigation Directives", heading_style))
-    for r in risks:
-        if isinstance(r, dict):
-            r_title = clean_pdf_text(r.get("title", "Risk Item"))
-            r_level = clean_pdf_text(r.get("level", "Unspecified"))
-            r_why = clean_pdf_text(r.get("why_it_matters", "N/A"))
-            r_check = clean_pdf_text(r.get("what_to_check", "N/A"))
-            p_text = f"<b>[{r_level.upper()}] {r_title}</b><br/>• <i>Why Flagged:</i> {clean_pdf_text(r.get('flagged_reason'))}<br/>• <i>Impact:</i> {r_why}<br/>• <i>Audit Checkpoint:</i> {r_check}"
-        else:
-            p_text = f"<b>[FLAGGED RISK]</b> {clean_pdf_text(r)}"
-        
-        story.append(Paragraph(p_text, body_style))
-        story.append(Spacer(1, 4))
+    from reportlab.platypus import KeepTogether
+    story.append(Paragraph("Financial observations | amounts in workbook units", heading_style))
+    for row in risks:
+        title, status, observation, basis, followup = [clean_pdf_text(row[k]) for k in
+            ("title","level","flagged_reason","why_it_matters","what_to_check")]
+        story.append(KeepTogether([Paragraph(f"<b>{title} | {status}</b>",body_style),
+            Paragraph(observation,body_style),Paragraph(f"Basis: {basis}  Review: {followup}",small_style),Spacer(1,7)]))
 
     document.build(story)
     buffer.seek(0)
@@ -884,16 +933,16 @@ if not st.session_state.analysis_complete:
         <div class="hero-content-v2">
             <h1 class="hero-heading-v2">
                 Turn Financial Data into<br>
-                <span class="hero-gradient-v2">Actionable Risk Intelligence</span>
+                <span class="hero-gradient-v2">Financial Comparisons</span>
             </h1>
             <div class="hero-sub-v2">
-                Upload your financial statements and our AI will identify risks,
+                Upload your financial statements to compare periods,
                 highlight what matters, and guide you on what to investigate.
             </div>
         </div>
         <div class="analytics-scene-v2">
             <div class="floating-tag-v2 tag-risk-v2">
-                Risk Detection
+                Data checks
             </div>
             <div class="dashboard-panel-v2">
                 <div class="chart-line-v2"></div>
@@ -929,8 +978,8 @@ if not st.session_state.analysis_complete:
             <div class="hero-feature-v2">
                 <div class="feature-icon-v2">🛡️</div>
                 <div>
-                    <div class="feature-title-v2">Risk Identification</div>
-                    <div class="feature-desc-v2">AI-powered risk detection</div>
+                    <div class="feature-title-v2">Financial observations</div>
+                    <div class="feature-desc-v2">Historical comparisons</div>
                 </div>
             </div>
             <div class="hero-feature-v2">
@@ -1129,13 +1178,12 @@ if not st.session_state.analysis_complete:
                 <div>
                     <div class="workflow-title-v2">
                         <span class="step-number-v2">2</span>
-                        Identify Risk
+                        Compare periods
                     </div>
                     <div class="workflow-desc-v2">
-                        AI analyzes your data and identifies<br>
-                        key financial risks and anomalies.
+                        Compare reported values and check<br>which periods are available.
                     </div>
-                    <span class="workflow-tag-v2 workflow-tag-risk-v2">AI-Powered Analysis</span>
+                    <span class="workflow-tag-v2 workflow-tag-risk-v2">Financial review</span>
                 </div>
             </div>
             <div class="workflow-arrow-v2">→</div>
@@ -1147,7 +1195,7 @@ if not st.session_state.analysis_complete:
                         Investigate
                     </div>
                     <div class="workflow-desc-v2">
-                        Understand why each risk matters<br>
+                        See the calculation<br>
                         and what you should check next.
                     </div>
                     <span class="workflow-tag-v2 workflow-tag-investigate-v2">Actionable Insights</span>
@@ -1165,14 +1213,14 @@ if not st.session_state.analysis_complete:
             <div class="bottom-icon-v2">⚡</div>
             <div>
                 <div class="bottom-title-v2">Early Warning System</div>
-                <div class="bottom-desc-v2">Detect risks before they impact</div>
+                <div class="bottom-desc-v2">Review financial movements</div>
             </div>
         </div>
         <div class="bottom-item-v2">
             <div class="bottom-icon-v2">🎯</div>
             <div>
                 <div class="bottom-title-v2">Focus on What Matters</div>
-                <div class="bottom-desc-v2">Prioritized risks, not data overload</div>
+                <div class="bottom-desc-v2">Figures and supporting checks</div>
             </div>
         </div>
         <div class="bottom-item-v2">
@@ -1384,9 +1432,9 @@ equity = get_value(financial_data, "total_equity")
 ocf = get_value(financial_data, "operating_cash_flow")
 
 revenue_growth = yoy(revenue, previous_revenue)
-current_ratio = safe_ratio(current_assets, current_liabilities)
-profit_margin = safe_ratio(net_profit, revenue)
-debt_equity = safe_ratio(debt, equity)
+current_ratio = safe_ratio(current_assets, current_liabilities) if current_liabilities and current_liabilities>0 else None
+profit_margin = safe_ratio(net_profit, revenue) if revenue and revenue>0 else None
+debt_equity = safe_ratio(debt, equity) if equity and equity>0 else None
 
 
 
@@ -2533,14 +2581,9 @@ div.stDownloadButton > button {
 # ============================================================
 # BUILD DATA
 # ============================================================
-summary_text = "Analysis completed."
-if isinstance(intelligence, dict):
-    summary_text = intelligence.get(
-        "management_summary",
-        "Analysis completed."
-    )
-overall = intelligence.get("overall_risk", {}) if isinstance(intelligence, dict) else {}
-overall_level = overall.get("level", "NOT AVAILABLE")
+intelligence = generate_financial_intelligence(financial_data)
+summary_text = intelligence["management_summary"]
+overall_level = intelligence["coverage"]
 trend_metrics = {
     "Revenue": "revenue",
     "Net Profit": "net_profit",
@@ -2586,335 +2629,7 @@ ratio_rows = [
         "Target": "> 10%"
     },
 ]
-raw_risks = (
-    intelligence.get("risks", {})
-    if isinstance(intelligence, dict)
-    else {}
-)
-risks_list = []
-if isinstance(raw_risks, dict):
-    for risk_name, risk_data in raw_risks.items():
-        if not isinstance(risk_data, dict):
-            continue
-        level = str(
-            risk_data.get(
-                "level",
-                "NOT AVAILABLE"
-            )
-        ).upper()
-        if level == "HIGH":
-            badge = "🔴"
-            color_class = "risk-high"
-        elif level == "MEDIUM":
-            badge = "🟡"
-            color_class = "risk-medium"
-        elif level == "LOW":
-            badge = "🟢"
-            color_class = "risk-low"
-        else:
-            badge = "⚪"
-            color_class = "risk-unavailable"
-        evidence = risk_data.get(
-            "evidence",
-            "Insufficient financial data to reliably assess this area."
-        )
-        financial_impact = risk_data.get(
-            "financial_impact",
-            "Cannot determine financial impact from the available information."
-        )
-        recommended_action = risk_data.get(
-            "recommended_action",
-            "Provide the missing financial information for a reliable assessment."
-        )
-        risks_list.append(
-            {
-                "title": risk_name,
-                "badge": badge,
-                "level": level,
-                "color_class": color_class,
-                "flagged_reason": evidence,
-                "evidence": evidence,
-                "what_changed": (
-                    {
-                        "Liquidity Risk": (
-                            f"The analysis identified a liquidity-related observation: {evidence} "
-                            f"The investigation should determine whether the reported current-asset "
-                            f"position represents genuinely available liquidity or whether a material "
-                            f"portion is tied up in receivables, inventory or other assets that may not "
-                            f"convert to cash when required. The current ratio should therefore be "
-                            f"considered together with cash balances, operating cash generation, "
-                            f"short-term obligations and near-term funding requirements."
-                        ),
-                        "Collection Risk": (
-                            f"The analysis identified a collection-related observation: {evidence} "
-                            f"The key issue is whether reported trade receivables are being converted "
-                            f"into cash within commercially reasonable credit periods. The investigation "
-                            f"should establish whether overdue balances have increased, whether the "
-                            f"exposure is concentrated among particular customers, and whether balances "
-                            f"outstanding at year-end were subsequently collected."
-                        ),
-                        "Inventory Risk": (
-                            f"The analysis identified an inventory-related observation: {evidence} "
-                            f"The investigation should establish whether the reported inventory balance "
-                            f"is supported by physical quantities, appropriate valuation and expected "
-                            f"future sale or use. Particular attention should be given to slow-moving, "
-                            f"obsolete, damaged or unusually aged items and to movements that are not "
-                            f"consistent with sales and production activity."
-                        ),
-                        "Leverage Risk": (
-                            f"The analysis identified a leverage-related observation: {evidence} "
-                            f"The investigation should determine whether the reported debt position "
-                            f"is consistent with the company's repayment capacity, contractual "
-                            f"obligations and operating cash generation. Particular attention should "
-                            f"be given to new borrowings, refinancing dependence, repayment pressure, "
-                            f"interest obligations and potential covenant issues."
-                        ),
-                        "Profitability Risk": (
-                            f"The analysis identified a profitability-related observation: {evidence} "
-                            f"The investigation should determine whether reported margins and profits "
-                            f"are supported by sustainable revenue, appropriate cost recognition and "
-                            f"normal operating activity. Unusual period-end income, one-off gains, "
-                            f"expense classification changes and significant margin movements should "
-                            f"be separately assessed."
-                        ),
-                        "Cash-Flow Risk": (
-                            f"The analysis identified a cash-flow-related observation: {evidence} "
-                            f"The investigation should reconcile reported profit with operating cash "
-                            f"generation and establish which working-capital or non-cash movements "
-                            f"explain the difference. Particular attention should be given to whether "
-                            f"cash generation is consistently weaker than accounting earnings."
-                        ),
-                        "Earnings Quality Risk": (
-                            f"The analysis identified an earnings-quality observation: {evidence} "
-                            f"The investigation should determine whether reported accounting earnings "
-                            f"are supported by underlying cash generation and sustainable operating "
-                            f"activity. Persistent differences between profit and operating cash flow, "
-                            f"rapid receivables growth or unusual working-capital movements should "
-                            f"be investigated rather than treated as isolated fluctuations."
-                        )
-                    }.get(
-                        risk_name,
-                        f"The analysis identified {risk_name.lower()} based on the available evidence: {evidence}"
-                    )
-                ),
-                "why_it_matters": (
-                    {
-                        "Liquidity Risk": (
-                            f"{financial_impact} A reported current-asset cushion does not necessarily "
-                            f"mean that the company has sufficient immediately available funds. "
-                            f"Receivables may be slow to collect, inventory may not be readily "
-                            f"convertible into cash, and short-term borrowings may create additional "
-                            f"funding pressure. The investigation therefore needs to distinguish "
-                            f"accounting liquidity from actual near-term cash availability."
-                        ),
-                        "Collection Risk": (
-                            f"{financial_impact} Weak collection can convert reported revenue and "
-                            f"profit into balances that remain unrealised in cash. This may increase "
-                            f"credit-loss exposure, working-capital requirements and the risk that "
-                            f"receivables are overstated. It can also indicate aggressive credit "
-                            f"terms, customer concentration or unusual year-end revenue recognition."
-                        ),
-                        "Inventory Risk": (
-                            f"{financial_impact} Inventory directly affects both the balance sheet "
-                            f"and cost of sales. If inventory is obsolete, slow-moving, damaged or "
-                            f"incorrectly valued, assets and profit may be overstated. Inventory "
-                            f"movements should therefore be assessed against physical existence, "
-                            f"ageing, turnover and expected realisable value."
-                        ),
-                        "Leverage Risk": (
-                            f"{financial_impact} Excessive or rapidly increasing debt can create "
-                            f"interest, repayment and refinancing pressure even where reported profit "
-                            f"appears acceptable. Debt classification, covenant compliance, security "
-                            f"arrangements and repayment schedules may also affect the financial "
-                            f"statements and the assessment of going-concern risk."
-                        ),
-                        "Profitability Risk": (
-                            f"{financial_impact} Profitability movements affect the reliability of "
-                            f"reported performance and may influence management decisions and financial "
-                            f"reporting judgments. Significant changes should be separated into "
-                            f"volume, price, mix, cost and one-off effects so that sustainable "
-                            f"operating performance can be distinguished from temporary movements."
-                        ),
-                        "Cash-Flow Risk": (
-                            f"{financial_impact} Profit without corresponding operating cash generation "
-                            f"can indicate that earnings are being absorbed by receivables, inventory "
-                            f"or other working-capital requirements. Persistent weak cash conversion "
-                            f"may increase liquidity pressure and warrants reconciliation to the "
-                            f"underlying cash-flow statement and supporting balances."
-                        ),
-                        "Earnings Quality Risk": (
-                            f"{financial_impact} Earnings quality is important because accounting profit "
-                            f"can increase without a corresponding improvement in cash generation. "
-                            f"Persistent divergence may arise from weak collections, inventory build-up, "
-                            f"timing differences, aggressive revenue recognition or other accounting "
-                            f"movements and therefore requires transaction-level investigation."
-                        )
-                    }.get(
-                        risk_name,
-                        financial_impact
-                    )
-                ),
-                "implications": (
-                    {
-                        "Liquidity Risk": (
-                            "The principal investigation question is whether the company can meet "
-                            "short-term obligations from genuinely available cash and normal operating "
-                            "cash generation. Review should consider the quality and ageing of current "
-                            "assets, upcoming liabilities, borrowing maturities and any dependence "
-                            "on refinancing or additional funding."
-                        ),
-                        "Collection Risk": (
-                            "The principal investigation question is whether receivables are recoverable "
-                            "at their recorded amounts. If significant balances remain unpaid after "
-                            "year-end, are disputed, are concentrated with a few customers or have "
-                            "required repeated extensions, the recoverability assessment and any "
-                            "expected credit-loss provision should be reconsidered."
-                        ),
-                        "Inventory Risk": (
-                            "The principal investigation question is whether inventory exists, is "
-                            "appropriately valued and is expected to be sold or consumed. Material "
-                            "ageing, weak turnover, physical-count differences or inventory that has "
-                            "not moved after year-end may indicate valuation or obsolescence issues."
-                        ),
-                        "Leverage Risk": (
-                            "The principal investigation question is whether debt obligations are "
-                            "fully captured, correctly classified and realistically serviceable. "
-                            "Potential covenant breaches, overdue repayments, refinancing dependence "
-                            "or significant secured borrowing may require additional assessment."
-                        ),
-                        "Profitability Risk": (
-                            "The principal investigation question is whether reported profit represents "
-                            "repeatable operating performance. Significant one-off income, unusual "
-                            "expense movements, margin changes or late-period transactions should be "
-                            "isolated and supported before relying on the reported result."
-                        ),
-                        "Cash-Flow Risk": (
-                            "The principal investigation question is why accounting earnings are not "
-                            "converting into operating cash. Working-capital movements, non-cash items, "
-                            "supplier terms, customer collections and unusual financing or investing "
-                            "transactions should be reconciled to the cash-flow statement."
-                        ),
-                        "Earnings Quality Risk": (
-                            "The principal investigation question is whether reported earnings are "
-                            "supported by sustainable underlying activity. Persistent profit-to-cash "
-                            "divergence, large receivables or inventory movements and unusual year-end "
-                            "transactions should be tested at transaction level."
-                        )
-                    }.get(
-                        risk_name,
-                        f"The current information does not by itself establish the cause of the {risk_name.lower()}. "
-                        f"Further investigation is required to distinguish a normal business movement "
-                        f"from a movement requiring audit attention. {financial_impact}"
-                    )
-                ),
-                "what_to_check": (
-                    {
-                        "Liquidity Risk": (
-                            "Reconcile cash and cash equivalents to bank statements and the general ledger. "
-                            "Review subsequent cash movements, short-term borrowing maturities, overdue "
-                            "liabilities and expected operating cash inflows. Examine whether material "
-                            "current assets are readily realisable and identify any dependence on "
-                            "renewed borrowing or management funding. Compare the resulting liquidity "
-                            "position with near-term contractual obligations."
-                        ),
-                        "Collection Risk": (
-                            "Obtain the detailed receivables ageing and reconcile it to the general ledger. "
-                            "Identify the largest and oldest outstanding balances and trace them to invoices, "
-                            "delivery evidence, customer confirmations, subsequent receipts and credit notes. "
-                            "Review post-year-end collections and investigate balances that remain unpaid, "
-                            "disputed or repeatedly extended. Assess customer concentration and whether "
-                            "the expected credit-loss provision remains appropriate."
-                        ),
-                        "Inventory Risk": (
-                            "Reconcile the inventory listing to the general ledger and inspect the ageing "
-                            "profile. Identify slow-moving, obsolete and high-value items. Trace selected "
-                            "items to purchase records, goods received documentation and physical-count "
-                            "records. Compare quantities and valuation with post-year-end sales or usage, "
-                            "and investigate material count differences, write-downs or items with weak "
-                            "future demand. Confirm that the valuation basis remains supportable."
-                        ),
-                        "Leverage Risk": (
-                            "Obtain complete loan and borrowing schedules and reconcile principal balances "
-                            "and accrued interest to the financial statements. Review repayment dates, "
-                            "interest rates, security and refinancing arrangements. Inspect debt agreements "
-                            "for financial covenants and identify actual or potential breaches. Check "
-                            "whether current and non-current portions are correctly classified and whether "
-                            "any overdue or renegotiated borrowing requires separate consideration."
-                        ),
-                        "Profitability Risk": (
-                            "Bridge the year-on-year change in profit by analysing revenue, volume, pricing, "
-                            "gross margin and major expense categories. Investigate unusual journals, one-off "
-                            "income, significant expense reductions and late-period transactions. Reconcile "
-                            "material revenue and expense movements to supporting ledgers and source documents. "
-                            "Assess whether the reported margin is consistent with operational activity and "
-                            "whether any accounting classification or recognition issue could distort profit."
-                        ),
-                        "Cash-Flow Risk": (
-                            "Reconcile net profit to operating cash flow line by line. Identify the major "
-                            "working-capital adjustments and determine whether receivables, inventory or "
-                            "payables explain the cash shortfall. Trace significant cash movements to bank "
-                            "statements and supporting documentation. Review unusual financing, investing "
-                            "or related-party transactions and determine whether operating cash generation "
-                            "is sufficient to support normal operations and debt obligations."
-                        ),
-                        "Earnings Quality Risk": (
-                            "Compare profit with operating cash flow over the relevant periods and identify "
-                            "the largest sources of divergence. Analyse receivables, inventory and other "
-                            "working-capital movements, then test material year-end revenue and expense "
-                            "transactions. Trace significant receivables to subsequent collections and "
-                            "investigate unusual journals, one-off income, timing differences and transactions "
-                            "that increase accounting earnings without producing corresponding cash."
-                        )
-                    }.get(
-                        risk_name,
-                        f"Start by reconciling the reported figures to the underlying ledgers and "
-                        f"supporting schedules. Test the largest and most unusual movements, compare "
-                        f"them with the prior period, trace material balances to source documentation "
-                        f"and independently verify management explanations. Recommended action: "
-                        f"{recommended_action}"
-                    )
-                ),
-                "documents_required": {
-    "Liquidity Risk": [
-        "Bank Statements — verify actual cash balances, unusual transfers and year-end movements.",
-        "Cash Flow Statement — reconcile operating, investing and financing cash movements with the reported liquidity position.",
-        "Short-Term Borrowing Schedule — verify repayment obligations, refinancing dependence and near-term funding requirements."
-    ],
-    "Collection Risk": [
-        "Aged Receivables Ledger — analyse overdue balances, ageing concentration and long-outstanding customer amounts.",
-        "Customer Credit Policy — assess whether credit terms and collection practices are consistent with the reported receivables.",
-        "Top Customer Invoices — trace significant balances to invoices, subsequent receipts, credit notes and supporting sales documentation."
-    ],
-    "Inventory Risk": [
-        "Inventory Ageing Report — identify slow-moving, obsolete or unusually aged inventory.",
-        "Inventory Valuation Working — verify costing methodology, write-downs and whether carrying values remain supportable.",
-        "Physical Stock Count Report — compare recorded quantities with physical quantities and investigate material differences."
-    ],
-    "Leverage Risk": [
-        "Loan Schedules — reconcile principal, interest, maturity and outstanding balances to the financial statements.",
-        "Debt Repayment Schedule — assess near-term repayment pressure and refinancing requirements.",
-        "Loan / Debt Covenant Agreements — identify covenant requirements, breaches, security arrangements and potential classification implications."
-    ],
-    "Profitability Risk": [
-        "Detailed Profit & Loss — reconcile revenue, gross profit and expenses and identify unusual period movements.",
-        "Cost / Expense Break-up — investigate significant increases, reductions, one-off items and unusual expense classifications.",
-        "Gross Margin Analysis — assess whether margin movements are consistent with pricing, volume, product mix and cost changes."
-    ],
-    "Cash-Flow Risk": [
-        "Cash Flow Statement — reconcile operating cash generation with reported profit and investigate major reconciling items.",
-        "Bank Statements — verify actual cash movements and identify unusual receipts, payments or transfers.",
-        "Working Capital Movement Schedule — analyse the effect of receivables, inventory and payables movements on cash generation."
-    ],
-    "Earnings Quality Risk": [
-        "Cash Flow Statement — compare reported profit with operating cash generation and investigate persistent divergence.",
-        "Aged Receivables Ledger — determine whether reported revenue and profit are being converted into customer collections.",
-        "Working Capital Movement Schedule — identify whether working-capital movements explain the gap between accounting earnings and cash generation."
-    ]
-}.get(risk_name, [])
-            }
-        )# ============================================================
-# PDF — CREATED ONCE, AVAILABLE INSIDE DASHBOARD
-# ============================================================
+risks_list = intelligence["observations"]
 pdf_bytes = create_pdf_report(
     company_name=company_name,
     financial_data=financial_data,
@@ -3010,7 +2725,7 @@ with nav2:
 
 with nav3:
     if st.button(
-        "🚨  Risk & Investigation",
+        "Financial Review",
         key="custom_nav_risk",
         use_container_width=True
     ):
@@ -3056,7 +2771,7 @@ if st.session_state.active_analysis_tab == "dashboard":
                 🎯 Executive Dashboard: {company_name}
             </div>
             <div class="dashboard-section-subtitle">
-                High-level financial health and management decision view.
+                Reported balances and period comparisons.
             </div>
             """,
             unsafe_allow_html=True
@@ -3084,14 +2799,14 @@ if st.session_state.active_analysis_tab == "dashboard":
         ocf,
         ocf_previous
     )
-    overall_color = risk_color(overall_level)
+    overall_color = "#2563EB"
     exec_c1, exec_c2 = st.columns(2)
     with exec_c1:
         st.markdown(
             f"""
             <div class="executive-card">
                 <div class="executive-label">
-                    OVERALL ASSESSMENT
+                    COMPARISON COVERAGE
                 </div>
                 <div class="executive-value"
                      style="color:{overall_color};">
@@ -3126,8 +2841,7 @@ if st.session_state.active_analysis_tab == "dashboard":
                     </strong>
                 </div>
                 <div class="executive-description">
-                    🔎 Receivables, liquidity and cash conversion
-                    require attention.
+                    N/A means the comparison lacks a usable input.
                 </div>
             </div>
             """,
@@ -3160,7 +2874,7 @@ if st.session_state.active_analysis_tab == "dashboard":
             "Liquidity",
             fmt_ratio(current_ratio),
             "#2563EB",
-            "Moderate Risk",
+            "Current ratio",
             "Measures the company's ability to meet short-term obligations using current assets."
         ),
         (
@@ -3172,7 +2886,7 @@ if st.session_state.active_analysis_tab == "dashboard":
                 else None
             ),
             "#DC2626",
-            "Margin Compression",
+            "Net margin",
             "Shows the profit generated from revenue. Negative or declining margins require attention."
         ),
         (
@@ -3395,7 +3109,7 @@ if st.session_state.active_analysis_tab == "ratio":
                     {value}
                 </div>
                 <div class="ratio-target">
-                    Benchmark target: <b>{target}</b>
+                    Illustrative reference: <b>{target}</b>
                 </div>
             </div>
             """,
@@ -3406,396 +3120,15 @@ if st.session_state.active_analysis_tab == "ratio":
         unsafe_allow_html=True
     )
     st.markdown("## 📋 Detailed Ratio Analysis")
-    st.markdown('<div class="ratio-table-wrap"><table class="ratio-table"><thead><tr><th>Ratio</th><th>Current Value</th><th>Benchmark</th></tr></thead><tbody>' + ''.join('<tr><td class="ratio-label"><span class="ratio-indicator" style="background:' + {"Current Ratio":"#2563EB","Debt to Equity":"#7C3AED","Profit Margin":"#0891B2"}.get(r["Ratio"],"#2563EB") + ';"></span>' + str(r["Ratio"]) + '</td><td class="ratio-value" style="color:' + {"Current Ratio":"#2563EB","Debt to Equity":"#7C3AED","Profit Margin":"#0891B2"}.get(r["Ratio"],"#2563EB") + ';">' + str(r["Value"]) + '</td><td class="ratio-target">' + str(r["Target"]) + '</td></tr>' for r in ratio_rows) + '</tbody></table></div>', unsafe_allow_html=True)
+    st.markdown('<div class="ratio-table-wrap"><table class="ratio-table"><thead><tr><th>Ratio</th><th>Current Value</th><th>Illustrative reference</th></tr></thead><tbody>' + ''.join('<tr><td class="ratio-label"><span class="ratio-indicator" style="background:' + {"Current Ratio":"#2563EB","Debt to Equity":"#7C3AED","Profit Margin":"#0891B2"}.get(r["Ratio"],"#2563EB") + ';"></span>' + str(r["Ratio"]) + '</td><td class="ratio-value" style="color:' + {"Current Ratio":"#2563EB","Debt to Equity":"#7C3AED","Profit Margin":"#0891B2"}.get(r["Ratio"],"#2563EB") + ';">' + str(r["Value"]) + '</td><td class="ratio-target">' + str(r["Target"]) + '</td></tr>' for r in ratio_rows) + '</tbody></table></div>', unsafe_allow_html=True)
 # ============================================================
 # TAB 3 — RISK & INVESTIGATION
 # ============================================================
 if st.session_state.active_analysis_tab == "risk":
-    st.markdown(
-        """
-        <div class="risk-heading">
-            🚨 Risk & Investigation
-        </div>
-        <div class="dashboard-section-subtitle">
-            Prioritized financial risks first. Detailed investigation
-            appears only when the user opens a risk.
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-    if risks_list:
-        cols = st.columns(len(risks_list))
-        for idx, r in enumerate(risks_list):
-            with cols[idx]:
-                if isinstance(r, dict):
-                    badge = r.get("badge", "🔴")
-                    level = r.get("level", "High")
-                    title = r.get("title", "Risk Item")
-                    reason = r.get(
-                        "flagged_reason",
-                        "Flagged by analysis engine."
-                    )
-                    normalized_level = str(
-                        r.get(
-                            "level",
-                            "NOT AVAILABLE"
-                        )
-                    ).upper().strip()
-                    if normalized_level == "HIGH":
-                        badge = "🔴"
-                        color_class = "risk-high"
-                    elif normalized_level == "MEDIUM":
-                        badge = "🟡"
-                        color_class = "risk-medium"
-                    elif normalized_level == "LOW":
-                        badge = "🟢"
-                        color_class = "risk-low"
-                    else:
-                        badge = "⚪"
-                        color_class = "risk-unavailable"
-                        level = "NOT AVAILABLE"
-                else:
-                    badge = "🔴"
-                    level = "Attention Required"
-                    title = str(r)
-                    reason = "Financial variance flagged."
-                    color_class = "risk-high"
-                st.markdown(
-                    f"""
-                    <div class="risk-card {color_class}">
-                        <div class="risk-card-header">
-                            <span style="font-size:1.1rem;">
-                                {badge}
-                            </span>
-                            <span style="
-                                font-size:.75rem;
-                                font-weight:700;
-                                color:#64748B;">
-                                {level}
-                            </span>
-                        </div>
-                        <div class="risk-card-title">
-                            {title}
-                        </div>
-                        <div class="risk-card-desc">
-                            {reason}
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
-                if st.button(
-                    "🔎 Investigate →",
-                    key=f"investigate_risk_{idx}",
-                    use_container_width=True
-                ):
-                    st.session_state.selected_risk = r
-                    st.rerun()
-
-    else:
-        st.success(
-            "No structured financial risks were identified."
-        )
-    st.markdown(
-        """
-        <div class="dashboard-section-title">
-            🔬 Investigation
-        </div>
-        <div class="dashboard-section-subtitle">
-            Open a risk below to see the financial evidence,
-            implications and documents/data that should be checked.
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-    selected_risk = st.session_state.get("selected_risk", None)
-    if selected_risk is not None:
-        r = selected_risk
-        if isinstance(r, dict):
-            title = r.get("title", "Risk Item")
-            badge = r.get("badge", "🔴")
-            level = r.get("level", "High")
-            reason = r.get(
-                "flagged_reason",
-                "Flagged by analysis engine."
-            )
-            st.markdown(
-                f"""
-                <div class="investigation-panel">
-                    <div class="investigation-panel-header">
-                        <div>
-                            <div class="investigation-kicker">
-                                🔬 RISK INVESTIGATION
-                            </div>
-                            <div class="investigation-title">
-                                {badge} {title}
-                            </div>
-                        </div>
-                        <div class="investigation-level">
-                            {level}
-                        </div>
-                    </div>
-
-                </div>
-                """,
-                unsafe_allow_html=True
-            )
-
-            st.markdown(
-                f"""
-                <div style="
-                    margin: 18px 0 18px 0;
-                    padding: 20px 22px;
-                    border-radius: 14px;
-                    background: #FFFFFF;
-                    border: 1px solid #DCE5F0;
-                    box-shadow: 0 5px 18px rgba(15,23,42,.055);
-                ">
-                    <div style="
-                        font-size: 14px;
-                        font-weight: 850;
-                        color: #172B4D;
-                        margin-bottom: 8px;
-                    ">
-                        Financial Assessment
-                    </div>
-                    <div style="
-                        font-size: 13px;
-                        line-height: 1.7;
-                        color: #475569;
-                    ">
-                        {r.get("flagged_reason", "Not available")}
-                    </div>
-                </div>
-                <div style="
-                    display: grid;
-                    grid-template-columns: 1fr 1fr;
-                    gap: 16px;
-                    margin-bottom: 18px;
-                ">
-                    <div style="
-                        padding: 20px 22px;
-                        border-radius: 14px;
-                        background: #FFFFFF;
-                        border: 1px solid #DCE5F0;
-                        box-shadow: 0 5px 18px rgba(15,23,42,.055);
-                    ">
-                        <div style="
-                            font-size: 14px;
-                            font-weight: 850;
-                            color: #172B4D;
-                            margin-bottom: 9px;
-                        ">
-                            Financial Evidence
-                        </div>
-                        <div style="
-                            padding: 14px 16px;
-                            border-radius: 10px;
-                            background: #F8FAFC;
-                            border: 1px solid #E2E8F0;
-                            color: #334155;
-                            font-size: 13px;
-                            line-height: 1.65;
-                        ">
-                            {r.get("evidence", "Not available")}
-                        </div>
-                    </div>
-                    <div style="
-                        padding: 20px 22px;
-                        border-radius: 14px;
-                        background: #FFFFFF;
-                        border: 1px solid #DCE5F0;
-                        box-shadow: 0 5px 18px rgba(15,23,42,.055);
-                    ">
-                        <div style="
-                            font-size: 14px;
-                            font-weight: 850;
-                            color: #172B4D;
-                            margin-bottom: 9px;
-                        ">
-                            Financial Impact
-                        </div>
-                        <div style="
-                            font-size: 13px;
-                            line-height: 1.7;
-                            color: #475569;
-                        ">
-                            {r.get(
-                                "why_it_matters",
-                                "Cannot determine from available data."
-                            )}
-                        </div>
-                    </div>
-                </div>
-                <div style="
-                    display: grid;
-                    grid-template-columns: 1fr 1fr;
-                    gap: 16px;
-                    margin-bottom: 18px;
-                ">
-                    <div style="
-                        padding: 20px 22px;
-                        border-radius: 14px;
-                        background: #FFFFFF;
-                        border: 1px solid #DCE5F0;
-                        box-shadow: 0 5px 18px rgba(15,23,42,.055);
-                    ">
-                        <div style="
-                            font-size: 14px;
-                            font-weight: 850;
-                            color: #172B4D;
-                            margin-bottom: 9px;
-                        ">
-                            Assessment Implication
-                        </div>
-                        <div style="
-                            font-size: 13px;
-                            line-height: 1.7;
-                            color: #475569;
-                        ">
-                            {r.get(
-                                "implications",
-                                "No additional implication available."
-                            )}
-                        </div>
-                    </div>
-                    <div style="
-                        padding: 20px 22px;
-                        border-radius: 14px;
-                        background: #FFFFFF;
-                        border: 1px solid #DCE5F0;
-                        box-shadow: 0 5px 18px rgba(15,23,42,.055);
-                    ">
-                        <div style="
-                            font-size: 14px;
-                            font-weight: 850;
-                            color: #172B4D;
-                            margin-bottom: 9px;
-                        ">
-                            Recommended Review
-                        </div>
-                        <div style="
-                            font-size: 13px;
-                            line-height: 1.7;
-                            color: #475569;
-                        ">
-                            {r.get(
-                                "what_to_check",
-                                "Additional review required."
-                            )}
-                        </div>
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True
-            )
-            documents = r.get("documents_required", [])
-            c1, c2 = st.columns(2)
-            with c1:
-                st.markdown("#### Financial Evidence")
-                st.write(
-                    r.get(
-                        "evidence",
-                        "Not available"
-                    )
-                )
-                st.markdown("#### Financial Impact")
-                st.write(
-                    r.get(
-                        "why_it_matters",
-                        "Cannot determine from available data."
-                    )
-                )
-            with c2:
-                st.markdown("#### Assessment Implication")
-                st.write(
-                    r.get(
-                        "implications",
-                        "No additional implication available."
-                    )
-                )
-                st.markdown("#### Recommended Review")
-                st.write(
-                    r.get(
-                        "what_to_check",
-                        "Additional review required."
-                    )
-                )
-            documents = r.get("documents_required", [])
-
-            if isinstance(documents, list) and documents:
-                documents_html = "".join(
-                    f"<div class='investigation-evidence-item'>• {doc}</div>"
-                    for doc in documents
-                )
-            else:
-                documents_html = (
-                    "<div class='investigation-muted'>"
-                    "No additional documents were identified as required "
-                    "from the available financial statement data."
-                    "</div>"
-                )
-
-            st.markdown(
-                f"""
-                <div class="investigation-detail-card">
-                    <div class="investigation-detail-title">
-                        Supporting Documents / Data
-                    </div>
-                    <div class="investigation-detail-text">
-                        {documents_html}
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True
-            )
-
-            if st.button(
-                "← Back to All Risks",
-                key="back_to_all_risks",
-                use_container_width=False
-            ):
-                st.session_state.selected_risk = None
-                st.rerun()
-    else:
-        st.info(
-            "Select **🔎 Investigate →** on a risk above to open "
-            "its detailed investigation."
-        )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    st.subheader("Financial observations")
+    st.caption("Amounts use the workbook's units. Open a measure to see the calculation and supporting records to review.")
+    for row in risks_list:
+        with st.expander(row["title"]+" | "+row["level"], expanded=row["title"] in ("Inventory","Debt to equity")):
+            st.write(row["flagged_reason"])
+            st.caption(row["why_it_matters"])
+            st.write("Review: "+row["what_to_check"])
