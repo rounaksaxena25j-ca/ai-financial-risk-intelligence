@@ -1612,7 +1612,7 @@ def extract_from_sheet(
                     "other current liabil" in _child_label
                     or "short term provision" in _child_label
                     or "short-term provision" in _child_label
-                    or _child_label.startswith("total")
+                    or (_child_label.startswith("total") and "outstanding dues" not in _child_label)
                 ):
                     break
                 # Only aggregate trade-payable detail rows.
@@ -1894,10 +1894,11 @@ def derive_missing_totals(merged_results):
             if v is not None:
                 values.append(v)
 
-        if not values:
+        # Only derive a subtotal if all listed inputs exist. Zero is valid.
+        if len(values) != len(metrics):
             return None
 
-        return sum(values)
+        return math.fsum(values)
 
     # --------------------------------------------------------
     # CURRENT ASSETS
@@ -2097,7 +2098,7 @@ def standardize_financial_data(
             )
 
         for metric_key
-        in METRIC_ALIASES.keys()
+        in all_metric_keys
     }
 
     return data
@@ -2322,6 +2323,22 @@ def extract_financial_data(
             sheet_results[
                 sheet_name
             ] = {}
+
+    # Keep liquidity inputs together. A notes column, tax query or other
+    # worksheet must never fill a missing balance-sheet component.
+    liquidity_keys = {
+        "current_assets", "current_liabilities", "inventory",
+        "trade_receivables", "cash", "short_term_loans_advances",
+        "other_current_assets", "short_term_borrowings", "trade_payables",
+        "other_current_liabilities", "short_term_provisions",
+    }
+    primary = [name for name in sheet_results
+               if normalize_text(name) in {"balance sheet", "statement of financial position"}]
+    if len(primary) == 1:
+        for name, fields in sheet_results.items():
+            if name != primary[0]:
+                for key in liquidity_keys:
+                    fields.pop(key, None)
 
     merged_results = merge_results(
         sheet_results
