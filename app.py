@@ -142,7 +142,7 @@ def fmt_pct(value):
 
 def fmt_num(value):
     if value is None or pd.isna(value): return "N/A"
-    try: return f"${float(value):,.2f}"
+    try: return f"{float(value):,.2f}"
     except Exception: return "N/A"
 
 def fmt_ratio(value):
@@ -174,7 +174,45 @@ def calculate_change_label(change):
 # PDF REPORT GENERATOR (SAFE TYPE-CHECKING)
 # ============================================================
 
-def create_pdf_report(company_name, financial_data, intelligence, health_score, trend_rows, ratio_rows, risks):
+def pdf_checks(book, data):
+    """Compare current balances with the supported ratio schedule, in workbook units."""
+    import math
+    import re
+    def number(x):
+        try:
+            return float(x) if not isinstance(x, bool) and math.isfinite(float(x)) else None
+        except (TypeError,ValueError,OverflowError):
+            return None
+    def sheet(title):
+        matches = [df for name,df in book.items() if name.strip().lower()==title]
+        return matches[0] if len(matches)==1 else None
+    bs, ratios = sheet("balance sheet"), sheet("ratio")
+    reason = "Need Balance Sheet and RATIO sheets"
+    year = None
+    if bs is not None and ratios is not None:
+        reason = "Unrecognised RATIO layout or year"
+        if bs.shape[0]>=5 and bs.shape[1]>=4 and ratios.shape[0]>=6 and ratios.shape[1]>=5:
+            date = re.fullmatch(r"amount as on 31/03/(20\d\d)",str(bs.iat[4,3]).strip().lower())
+            header = str(ratios.iat[2,3]).strip().lower()
+            if date:
+                year = int(date[1])
+                if (header==f"current year {year-1}-{year%100:02d}"
+                    and [str(x).strip().lower() for x in ratios.iloc[3,3:5]]==["numerator","denominator"]
+                    and str(ratios.iat[4,2]).lower().replace(" ","")=="currentratio(currentassets/currentliabilities)"
+                    and str(ratios.iat[5,2]).lower().replace(" ","")=="debt-equity(longtermborrowingsandshorttermborrowings/totalequity)"):
+                    reason = ""
+    rows = []
+    for key,label,cell in [
+        ("current_assets","Current assets","D5"), ("current_liabilities","Current liabilities","E5"),
+        ("total_debt","Total borrowings","D6"), ("total_equity","Equity","E6")]:
+        a = number(data.get(key))
+        b = None if reason else number(ratios.iat[int(cell[1])-1,ord(cell[0])-65])
+        status = "Skipped" if a is None or b is None else ("Matched" if abs(a-b)<=0.01 else "Mismatch")
+        rows.append((label,cell,a,b,status))
+    return reason,year,rows
+
+
+def create_pdf_report(company_name, financial_data, intelligence, trend_rows, ratio_rows, risks):
     buffer = BytesIO()
     document = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=15 * mm, leftMargin=15 * mm, topMargin=15 * mm, bottomMargin=15 * mm)
     styles = getSampleStyleSheet()
@@ -185,34 +223,30 @@ def create_pdf_report(company_name, financial_data, intelligence, health_score, 
     small_style = ParagraphStyle("Small", parent=styles["BodyText"], fontSize=7, leading=10)
 
     story = []
-    story.append(Paragraph("AI FINANCIAL RISK INTELLIGENCE & AUDIT REPORT", title_style))
+    story.append(Paragraph("FINANCIAL ANALYSIS REPORT", title_style))
     story.append(Paragraph(f"Company Target: <b>{clean_pdf_text(company_name)}</b>", heading_style))
     story.append(Spacer(1, 8))
 
-    overall_lvl = "HIGH"
-    if isinstance(intelligence, dict):
-        overall_risk = intelligence.get("overall_risk")
-        if isinstance(overall_risk, dict):
-            overall_lvl = overall_risk.get("level", "HIGH")
-        elif isinstance(overall_risk, str):
-            overall_lvl = overall_risk
-
-    summary_table = Table(
-        [
-            [Paragraph("<b>Financial Health Score</b>", small_style), Paragraph("<b>Overall Risk Level</b>", small_style), Paragraph("<b>Status Assessment</b>", small_style)],
-            [Paragraph(f"{health_score}/100", small_style), Paragraph(clean_pdf_text(overall_lvl), small_style), Paragraph("Requires Investigation", small_style)],
-        ],
-        colWidths=[55 * mm, 55 * mm, 55 * mm],
-    )
+    reason, year, checks = financial_data.get("_pdf_checks", pdf_checks({},financial_data))
+    counts = [sum(row[-1]==s for row in checks) for s in ("Matched","Mismatch","Skipped")]
+    story.append(Paragraph("Financial verification" + (f" | March {year}" if year and not reason else ""), heading_style))
+    story.append(Paragraph(f"Checks run: {sum(counts[:2])} of {len(checks)}   |   Matched: {counts[0]}   |   Mismatched: {counts[1]}   |   Skipped: {counts[2]}",body_style))
+    def display(x):
+        return "Missing" if x is None else f"{x:,.2f}"
+    evidence = [["Balance","Extracted","RATIO cell","Schedule","Result"]]
+    for label,cell,a,b,status in checks:
+        evidence.append([label,display(a),cell if not reason else "-",display(b) if not reason else "-",status])
+    summary_table = Table(evidence,colWidths=[41*mm,36*mm,23*mm,36*mm,32*mm])
     summary_table.setStyle(TableStyle([
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-        ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
-        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"),
+        ("FONTSIZE",(0,0),(-1,-1),8),
+        ("BACKGROUND",(0,0),(-1,0),colors.HexColor("#183650")),
+        ("TEXTCOLOR",(0,0),(-1,0),colors.white),
+        ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.whitesmoke,colors.white]),
+        ("ALIGN",(1,1),(1,-1),"RIGHT"), ("ALIGN",(3,1),(3,-1),"RIGHT")
     ]))
     story.append(summary_table)
+    story.append(Paragraph(reason or "Amounts in workbook units. A match means the figures agree within 0.01. The schedule may reference the same source cells. Missing inputs are skipped.",body_style))
     story.append(Spacer(1, 10))
 
     story.append(Paragraph("Key Financial Movements", heading_style))
@@ -1270,7 +1304,7 @@ if not st.session_state.analysis_complete:
                     intelligence = generate_financial_intelligence(
                         financial_data
                     )
-                    # Save existing analysis results.
+                    financial_data["_pdf_checks"] = pdf_checks(workbook_data, financial_data)
                     st.session_state.company_name = company_name
                     st.session_state.financial_data = financial_data
                     st.session_state.validation_report = validation_report
@@ -1353,7 +1387,7 @@ revenue_growth = yoy(revenue, previous_revenue)
 current_ratio = safe_ratio(current_assets, current_liabilities)
 profit_margin = safe_ratio(net_profit, revenue)
 debt_equity = safe_ratio(debt, equity)
-health_score = 68
+
 
 
 # ------------------------------------------------------------
@@ -2885,7 +2919,6 @@ pdf_bytes = create_pdf_report(
     company_name=company_name,
     financial_data=financial_data,
     intelligence=intelligence,
-    health_score=health_score,
     trend_rows=trend_rows,
     ratio_rows=ratio_rows,
     risks=risks_list
