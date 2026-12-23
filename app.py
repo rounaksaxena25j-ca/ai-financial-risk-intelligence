@@ -229,6 +229,57 @@ def calculate_change_label(change):
     return "Increase" if change>0 else "Decrease" if change<0 else "Unchanged"
 
 
+def ebitda_bridge(book):
+    """Strict adapter for comparative March P&L statements. Keep source units."""
+    import re, math
+    def norm(x):
+        return re.sub('[^a-z]+',' ',str(x).lower()).strip()
+    sheets = [v for k,v in book.items() if norm(k) in ('p l','profit and loss','statement of profit and loss')]
+    if len(sheets)!=1:
+        return "Provide a single comparative P&L worksheet."
+    frame = sheets[0]
+    headers = []
+    for r in range(min(len(frame),20)):
+        for c in range(min(frame.shape[1],26)):
+            m = re.fullmatch(r'for the year ended march 31,? (20[0-9]{2})',str(frame.iat[r,c]).strip().lower())
+            if m:
+                headers.append((int(m[1]),r,c))
+    if len(headers)!=2:
+        return "Expected two March 31 year-end columns on the P&L sheet."
+    (y,r,a),(z,t,b)=sorted(headers)
+    if r!=t or z!=y+1 or min(a,b)<1:
+        return "Unable to identify two consecutive annual periods on one header row."
+    labels = {'Revenue':('revenue from operations','revenue from operaions'),
+              'Materials':('cost of material consumed','cost of materials consumed'),
+              'Employee benefits':('employee benefit expenses','employee benefits expenses'),
+              'Other expenses':('other expenses',),
+              'PBT':('profit before tax',),'Finance costs':('finance costs',),
+              'D&A':('depreciation amortisation expenses','depreciation and amortisation expenses'),
+              'Other income':('other income',)}
+    values={}
+    for key,variants in labels.items():
+        hits=[i for i in range(r+1,len(frame)) if any(norm(frame.iat[i,j]) in variants for j in range(min(a,b)))]
+        if len(hits)!=1:
+            return f"Check P&L line: {key}. Expected one matching row."
+        i=hits[0]
+        pair = [frame.iat[i,c] for c in (a,b)]
+        if any(isinstance(v,bool) or not pd.api.types.is_number(v) or not math.isfinite(float(v)) for v in pair):
+            return f"Missing or invalid amount for {key}, P&L row {i+1}."
+        values[key]=(float(pair[0]),float(pair[1]),f"{chr(65+a)}{i+1}, {chr(65+b)}{i+1}")
+    lines=[]
+    for key,sign in [('Revenue',1),('Materials',-1),('Employee benefits',-1),('Other expenses',-1)]:
+        old,new,ref=values[key]
+        lines.append((key,old,new,sign*(new-old),ref))
+    totals=[]
+    for col in (0,1):
+        direct=lines[0][col+1]-sum(line[col+1] for line in lines[1:])
+        control=sum(values[k][col] for k in ('PBT','Finance costs','D&A'))-values['Other income'][col]
+        if abs(direct-control)>0.01:
+            return f"FY {y+col} does not reconcile to PBT. Difference: {direct-control:,.2f}. Review additional income or expense lines."
+        totals.append(direct)
+    return (y,z,lines,totals,values)
+
+
 def pdf_checks(book, data):
     """Compare current balances with the supported ratio schedule, in workbook units."""
     import math
@@ -304,6 +355,20 @@ def create_pdf_report(company_name, financial_data, intelligence, trend_rows, ra
     story.append(Paragraph(reason or "Amounts in workbook units. A match means the figures agree within 0.01. The schedule may reference the same source cells. Missing inputs are skipped.",body_style))
     story.append(Spacer(1, 10))
 
+    bridge = financial_data.get("_bridge","Reload the workbook to generate the bridge.")
+    from reportlab.platypus import KeepTogether
+    details=[Paragraph("Operating EBITDA bridge",heading_style)]
+    if isinstance(bridge,str):
+        details.append(Paragraph(clean_pdf_text(bridge),body_style))
+    else:
+        y,z,lines,(start,end),values=bridge
+        chart=[["P&L line",str(y),str(z),"EBITDA impact","Source cells"]]
+        chart += [[k, f"{a:,.2f}", f"{b:,.2f}", f"{impact:+,.2f}",ref] for k,a,b,impact,ref in lines]
+        chart.append(["Operating EBITDA",f"{start:,.2f}",f"{end:,.2f}",f"{end-start:+,.2f}","Calculated"])
+        table=Table(chart,colWidths=[39*mm,34*mm,34*mm,35*mm,28*mm])
+        table.setStyle(TableStyle([("FONTSIZE",(0,0),(-1,-1),8),("BACKGROUND",(0,0),(-1,0),colors.HexColor("#183650")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("BACKGROUND",(0,-1),(-1,-1),colors.whitesmoke),("ALIGN",(1,0),(3,-1),"RIGHT")]))
+        details += [table,Paragraph("Workbook units. Expense decreases add to EBITDA. Both years reconcile within 0.01 to PBT + finance costs + depreciation and amortisation less other income. Figures rounded for display.",small_style)]
+    story.append(KeepTogether(details))
     story.append(Paragraph("Key Financial Movements", heading_style))
     move_data = [["Metric", "Current", "Previous", "YoY Change", "Signal"]]
     for row in trend_rows:
@@ -1352,6 +1417,7 @@ if not st.session_state.analysis_complete:
                     intelligence = generate_financial_intelligence(
                         financial_data
                     )
+                    financial_data["_bridge"] = ebitda_bridge(workbook_data)
                     financial_data["_pdf_checks"] = pdf_checks(workbook_data, financial_data)
                     st.session_state.company_name = company_name
                     st.session_state.financial_data = financial_data
@@ -2703,7 +2769,7 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-nav1, nav2, nav3 = st.columns(3, gap="medium")
+nav1, nav2, nav3, nav4 = st.columns(4, gap="medium")
 
 with nav1:
     if st.button(
@@ -2730,6 +2796,11 @@ with nav3:
         use_container_width=True
     ):
         st.session_state.active_analysis_tab = "risk"
+        st.rerun()
+
+with nav4:
+    if st.button("EBITDA Bridge", key="bridge_nav", use_container_width=True):
+        st.session_state.active_analysis_tab = "bridge"
         st.rerun()
 
 # Active-state styling
@@ -3132,3 +3203,19 @@ if st.session_state.active_analysis_tab == "risk":
             st.write(row["flagged_reason"])
             st.caption(row["why_it_matters"])
             st.write("Review: "+row["what_to_check"])
+
+if st.session_state.active_analysis_tab == "bridge":
+    st.subheader("Operating EBITDA bridge")
+    result = financial_data.get("_bridge","Reload the workbook to generate the bridge.")
+    if isinstance(result,str):
+        st.info(result)
+    else:
+        y,z,lines,(start,end),values=result
+        st.caption("Amounts in P&L units. Other income is excluded. A reduction in expenses adds to EBITDA.")
+        for col,label,amount in zip(st.columns(3),[f"FY {y}",f"FY {z}","Net change"],[start,end,end-start]):
+            col.metric(label,f"{amount:,.2f}")
+        st.table(pd.DataFrame([{"P&L line":k,str(y):f"{a:,.2f}",str(z):f"{b:,.2f}","EBITDA impact":f"{impact:+,.2f}","Source cells":ref} for k,a,b,impact,ref in lines]).set_index("P&L line"))
+        st.success("Both years reconcile to profit before tax within 0.01 workbook units.")
+        with st.expander("Check the calculation"):
+            st.write("Operating EBITDA = profit before tax + finance costs + depreciation and amortisation − other income.")
+            st.table(pd.DataFrame([{"Check":k,str(y):f"{a:,.2f}",str(z):f"{b:,.2f}","Source cells":ref} for k,(a,b,ref) in values.items() if k in ("PBT","Finance costs","D&A","Other income")]).set_index("Check"))
